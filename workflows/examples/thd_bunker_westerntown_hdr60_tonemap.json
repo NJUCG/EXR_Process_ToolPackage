@@ -1,0 +1,88 @@
+{
+  "id": "thd_bunker_westerntown_hdr60_tonemap",
+  "name": "THD Bunker/WesternTown HDR 60 Tonemap",
+  "description": "保留 scene -> sequence 两层接口：先筛场景，再发现 _60 序列，最后对每个序列里带 HDR 的 EXR 做 tonemap 到 tmp 目录。",
+  "variables": {
+    "dataset_root": {
+      "default": "D:\\data\\thddataset\\output"
+    },
+    "tmp_root": {
+      "default": "D:\\data\\thddataset\\tmp"
+    },
+    "scene_patterns": {
+      "default": [
+        "Bunker",
+        "WesternTown"
+      ]
+    },
+    "sequence_suffixes": {
+      "default": [
+        "_60"
+      ]
+    },
+    "hdr_pattern": {
+      "default": "*HDR*.exr"
+    }
+  },
+  "steps": [
+    {
+      "id": "batch_scene_input",
+      "type": "folder_discovery",
+      "config": {
+        "input_root": [
+          "{{dataset_root}}"
+        ],
+        "patterns": "{{scene_patterns}}"
+      }
+    },
+    {
+      "id": "foreach_scene",
+      "type": "foreach",
+      "config": {
+        "items": "{{steps.batch_scene_input.summary.items}}",
+        "item_name": "scene",
+        "index_name": "scene_index"
+      },
+      "steps": [
+        {
+          "id": "discover_sequences",
+          "type": "folder_discovery",
+          "config": {
+            "input_root": [
+              "{{scene.path}}"
+            ],
+            "suffixes": "{{sequence_suffixes}}",
+            "include": "",
+            "exclude": "",
+            "include_root_when_no_children": false
+          }
+        },
+        {
+          "id": "foreach",
+          "type": "foreach",
+          "config": {
+            "items": "{{steps.discover_sequences.summary.items}}",
+            "item_name": "sequence",
+            "index_name": "sequence_index"
+          },
+          "steps": [
+            {
+              "id": "tonemap_hdr",
+              "type": "tonemap",
+              "config": {
+                "input": "{{sequence.path}}",
+                "output": "{{tmp_root}}\\{{scene.name}}\\{{sequence.name}}",
+                "operation": "tonemap",
+                "output_format": "same",
+                "pattern": "{{hdr_pattern}}",
+                "normalize": false,
+                "recursive": true,
+                "overwrite": true
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

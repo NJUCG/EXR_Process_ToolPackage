@@ -1,0 +1,12 @@
+{
+  "input_root": "./input",
+  "output_root": "./output",
+  "relocate_input_before_run": false,
+  "input_staging_dir": "input",
+  "subfolder_suffixes": ["_30"],
+  "workers": 0,
+  "copy_buffers": [
+    "MotionVector"
+  ],
+  "combinations": []
+}

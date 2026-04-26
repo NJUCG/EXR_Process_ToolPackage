@@ -1,0 +1,23 @@
+{
+  "input_root": "./input",
+  "output_root": "./output",
+  "merge_sequences": [
+    {
+      "target_sequence": "Town_60",
+      "overlay_sequence": "Town_30",
+      "output_sequence_name": "Town_merge60with30",
+      "target_start_frame": 7,
+      "overlay_start_frame": 1,
+      "target_frame_step": 2,
+      "overlay_frame_step": 1,
+      "missing_behavior": "skip",
+      "buffer_mappings": [
+        {
+          "target_keyword": "PreTonemapHDRColor",
+          "overlay_keyword": "Color",
+          "output_suffix": "Color"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "color_input_root": "./input/merge60with30",
+  "mv_input_root": "./input/merge60with30",
+  "output_root": "./output/Town",
+  "output_sequence_name": "merge60with30_v2",
+
+  "history_weight": 0.90,
+  "min_history_weight": 0.55,
+
+  "clamp_mode": "ycocg_variance",
+  "clamp_radius": 1,
+  "clamp_gamma": 1.15,
+
+  "disocclusion_strength": 1.0,
+  "anti_ghosting_threshold": 0.0,
+
+  "reset_on_cut": true,
+  "cut_threshold": 0.25,
+
+  "history_filter": "lanczos4",
+  "luminance_weighting": true,
+
+  "mv_x_channel": 2,
+  "mv_y_channel": 1,
+  "mv_sign_x": -1.0,
+  "mv_sign_y": 1.0,
+  "invert_y": false,
+  "border_value": 0.0,
+
+  "motion_ref_pixels": 8.0,
+
+  "edge_aware_strength": 0.35,
+  "edge_reference_std": 0.050,
+
+  "frame_start": 300,
+  "frame_end": 400,
+
+  "write_diagnostics": true,
+
+  "color_keyword": "Color",
+  "mv_keyword": "MotionVector",
+  "output_suffix": "Color"
+}

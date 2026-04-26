@@ -1,0 +1,262 @@
+{
+  "input_root": "./input",
+  "relocate_input_before_run": false,
+  "input_staging_dir": "input",
+  "subfolder_suffixes": ["_60"],
+  "sample_ratio": 0.03,
+  "min_samples": 1,
+  "sampling_mode": "uniform",
+  "print_top_issues": 20,
+  "report_output_dir": "./output/check_reports",
+  "buffer_checks": {
+    "PreTonemapHDRColor": {
+      "rules": [
+        {
+          "name": "finite",
+          "type": "finite_ratio_min",
+          "min_ratio": 1.0
+        },
+        {
+          "name": "not_near_black",
+          "type": "nonzero_pixel_ratio_min",
+          "min_ratio": 0.001,
+          "epsilon": 1e-6
+        },
+        {
+          "name": "has_spatial_variation",
+          "type": "max_channel_std_min",
+          "min_value": 0.0001
+        }
+      ]
+    },
+    "BaseColor": {
+      "rules": [
+        {
+          "name": "finite",
+          "type": "finite_ratio_min",
+          "min_ratio": 1.0
+        },
+        {
+          "name": "not_all_black",
+          "type": "nonzero_pixel_ratio_min",
+          "min_ratio": 0.001,
+          "epsilon": 1e-6
+        },
+        {
+          "name": "has_spatial_variation",
+          "type": "max_channel_std_min",
+          "min_value": 0.0001
+        }
+      ]
+    },
+    "MyStencil": {
+      "rules": [
+        {
+          "name": "finite",
+          "type": "finite_ratio_min",
+          "min_ratio": 1.0
+        },
+        {
+          "name": "non_negative",
+          "type": "min_value",
+          "min_allowed": 0.0,
+          "tolerance": 0.0001
+        },
+        {
+          "name": "integer_like",
+          "type": "integer_like_ratio_min",
+          "min_ratio": 0.999,
+          "tolerance": 0.0001
+        },
+        {
+          "name": "not_all_zero",
+          "type": "nonzero_pixel_ratio_min",
+          "min_ratio": 0.000001,
+          "epsilon": 0.0001
+        }
+      ]
+    },
+    "MotionVector": {
+      "rules": [
+        {
+          "name": "finite",
+          "type": "finite_ratio_min",
+          "min_ratio": 1.0
+        },
+        {
+          "name": "not_all_zero",
+          "type": "nonzero_pixel_ratio_min",
+          "min_ratio": 0.000001,
+          "epsilon": 0.000001
+        },
+        {
+          "name": "has_spatial_variation",
+          "type": "max_channel_std_min",
+          "min_value": 0.0001
+        }
+      ]
+    },
+    "WorldPosition": {
+      "rules": [
+        {
+          "name": "finite",
+          "type": "finite_ratio_min",
+          "min_ratio": 1.0
+        },
+        {
+          "name": "not_all_zero",
+          "type": "nonzero_pixel_ratio_min",
+          "min_ratio": 0.000001,
+          "epsilon": 0.000001
+        },
+        {
+          "name": "has_spatial_variation",
+          "type": "max_channel_std_min",
+          "min_value": 0.0001
+        }
+      ]
+    },
+    "MyShadowMap": {
+      "rules": [
+        {
+          "name": "finite",
+          "type": "finite_ratio_min",
+          "min_ratio": 1.0
+        },
+        {
+          "name": "range_0_1",
+          "type": "value_range_ratio",
+          "min_value": 0.0,
+          "max_value": 1.0,
+          "min_ratio": 0.999,
+          "tolerance": 0.001
+        },
+        {
+          "name": "not_all_zero",
+          "type": "nonzero_pixel_ratio_min",
+          "min_ratio": 0.000001,
+          "epsilon": 0.000001
+        },
+        {
+          "name": "not_all_one",
+          "type": "near_value_ratio_max",
+          "target": 1.0,
+          "max_ratio": 0.99999,
+          "tolerance": 0.000001
+        }
+      ]
+    },
+    "Metallic": {
+      "rules": [
+        {
+          "name": "finite",
+          "type": "finite_ratio_min",
+          "min_ratio": 1.0
+        },
+        {
+          "name": "range_0_1",
+          "type": "value_range_ratio",
+          "min_value": 0.0,
+          "max_value": 1.0,
+          "min_ratio": 0.999,
+          "tolerance": 0.001
+        }
+      ]
+    },
+    "Specular": {
+      "rules": [
+        {
+          "name": "finite",
+          "type": "finite_ratio_min",
+          "min_ratio": 1.0
+        },
+        {
+          "name": "range_0_1",
+          "type": "value_range_ratio",
+          "min_value": 0.0,
+          "max_value": 1.0,
+          "min_ratio": 0.999,
+          "tolerance": 0.001
+        }
+      ]
+    },
+    "Roughness": {
+      "rules": [
+        {
+          "name": "finite",
+          "type": "finite_ratio_min",
+          "min_ratio": 1.0
+        },
+        {
+          "name": "range_0_1",
+          "type": "value_range_ratio",
+          "min_value": 0.0,
+          "max_value": 1.0,
+          "min_ratio": 0.999,
+          "tolerance": 0.001
+        }
+      ]
+    },
+    "NoV": {
+      "rules": [
+        {
+          "name": "finite",
+          "type": "finite_ratio_min",
+          "min_ratio": 1.0
+        },
+        {
+          "name": "range_0_1",
+          "type": "value_range_ratio",
+          "min_value": 0.0,
+          "max_value": 1.0,
+          "min_ratio": 0.999,
+          "tolerance": 0.001
+        }
+      ]
+    },
+    "MyWorldNormal": {
+      "rules": [
+        {
+          "name": "finite",
+          "type": "finite_ratio_min",
+          "min_ratio": 1.0
+        },
+        {
+          "name": "range_minus1_1",
+          "type": "value_range_ratio",
+          "channels": [0, 1, 2],
+          "min_value": -1.0,
+          "max_value": 1.0,
+          "min_ratio": 0.99,
+          "tolerance": 0.01
+        }
+      ]
+    },
+    "SceneDepth": {
+      "rules": [
+        {
+          "name": "finite",
+          "type": "finite_ratio_min",
+          "min_ratio": 1.0
+        },
+        {
+          "name": "non_negative",
+          "type": "min_value",
+          "min_allowed": 0.0,
+          "tolerance": 0.0001
+        },
+        {
+          "name": "not_all_zero",
+          "type": "nonzero_pixel_ratio_min",
+          "min_ratio": 0.000001,
+          "epsilon": 0.000001
+        },
+        {
+          "name": "has_depth_distribution",
+          "type": "max_channel_std_min",
+          "min_value": 0.0001
+        }
+      ]
+    }
+  }
+}

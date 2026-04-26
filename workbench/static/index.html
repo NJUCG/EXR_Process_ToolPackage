@@ -1,0 +1,1018 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>process_exr Workbench</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/font-awesome@4.7.0/css/font-awesome.min.css" />
+    <script crossorigin src="https://cdn.jsdelivr.net/npm/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://cdn.jsdelivr.net/npm/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@babel/standalone/babel.min.js"></script>
+    <style>
+      html, body, #root { height: 100%; }
+      textarea { tab-size: 2; }
+      .scrollbar-thin::-webkit-scrollbar { width: 8px; height: 8px; }
+      .scrollbar-thin::-webkit-scrollbar-thumb { background: #94a3b8; border-radius: 4px; }
+      .scrollbar-thin::-webkit-scrollbar-track { background: #e5e7eb; }
+      .node-rail::before { content: ""; position: absolute; left: 27px; top: 48px; bottom: 18px; width: 2px; background: #d1d5db; }
+      .select-text { -webkit-user-select: text; user-select: text; }
+    </style>
+  </head>
+  <body class="bg-zinc-100 text-zinc-900">
+    <div id="root"></div>
+    <script type="text/babel">
+      const { useEffect, useMemo, useState } = React;
+
+      const groupLabels = { required: "必填", basic: "基础", advanced: "高级", debug: "诊断" };
+      const nodeKindLabels = { input: "输入", process: "处理", control: "流程控制", output: "输出", utility: "通用" };
+
+      function joinProcessPath(base, ...parts) {
+        const normalizedBase = String(base || "").trim().replace(/[\\/]+$/, "");
+        if (!normalizedBase) return parts.reduce((path, part) => path ? `${path}/${part}` : `./${part}`, "");
+        return parts.reduce((path, part) => `${path}\\${part}`, normalizedBase);
+      }
+
+      function buildEmptyWorkflow(processExrDir = "") {
+        return {
+          id: "new_workflow",
+          name: "New Workflow",
+          description: "",
+          variables: {
+            scene: { default: "Town" },
+            input_root: { default: joinProcessPath(processExrDir, "input") },
+            output_root: { default: joinProcessPath(processExrDir, "output", "{{scene}}") }
+          },
+          steps: []
+        };
+      }
+
+      function isPlaceholderWorkflow(workflow) {
+        return Boolean(workflow) && workflow.id === "new_workflow" && !workflow.description && (workflow.steps || []).length === 0;
+      }
+
+      function App() {
+        const [services, setServices] = useState([]);
+        const [processExrDir, setProcessExrDir] = useState("");
+        const [workflows, setWorkflows] = useState([]);
+        const [workflowPath, setWorkflowPath] = useState("process_exr/workflows/user/new_workflow.json");
+        const [workflow, setWorkflow] = useState(() => clone(buildEmptyWorkflow("")));
+        const [rawText, setRawText] = useState(() => JSON.stringify(buildEmptyWorkflow(""), null, 2));
+        const [showRaw, setShowRaw] = useState(false);
+        const [selectedServiceType, setSelectedServiceType] = useState("");
+        const [selectedStepId, setSelectedStepId] = useState("");
+        const [insertionTargetId, setInsertionTargetId] = useState("");
+        const [dragStepId, setDragStepId] = useState("");
+        const [nodeFilter, setNodeFilter] = useState("all");
+        const [inspectorTab, setInspectorTab] = useState("node");
+        const [leftWidth, setLeftWidth] = useState(300);
+        const [rightWidth, setRightWidth] = useState(420);
+        const [drafts, setDrafts] = useState({});
+        const [result, setResult] = useState(null);
+        const [runJob, setRunJob] = useState(null);
+        const [showResultPanel, setShowResultPanel] = useState(true);
+        const [busy, setBusy] = useState(false);
+        const [error, setError] = useState("");
+
+        useEffect(() => { refresh(); }, []);
+        useEffect(() => { if (inspectorTab === "files") setInspectorTab("node"); }, [inspectorTab]);
+        useEffect(() => {
+          if (!runJob?.job_id || !["pending", "running", "cancelling"].includes(runJob.status)) return undefined;
+          let disposed = false;
+          async function pollJob() {
+            try {
+              const data = await api(`/api/workflows/run/jobs/${encodeURIComponent(runJob.job_id)}`);
+              if (disposed) return;
+              setRunJob(data);
+              if (data.result) setResult(data.result);
+            } catch (err) {
+              if (!disposed) setError(err.message);
+            }
+          }
+          pollJob();
+          const timer = window.setInterval(pollJob, 1000);
+          return () => {
+            disposed = true;
+            window.clearInterval(timer);
+          };
+        }, [runJob?.job_id, runJob?.status]);
+
+        const serviceMap = useMemo(() => services.reduce((map, service) => ({ ...map, [service.service_type]: service }), {}), [services]);
+        const filteredServices = useMemo(() => services.filter(service => {
+          if (nodeFilter === "input") return service.node_kind === "input";
+          if (nodeFilter === "control") return service.node_kind === "control";
+          if (nodeFilter === "process") return !["input", "control"].includes(service.node_kind);
+          return true;
+        }), [services, nodeFilter]);
+        const selectedStep = useMemo(() => findStepById(workflow.steps || [], selectedStepId), [workflow, selectedStepId]);
+        const insertionTargetStep = useMemo(() => findStepById(workflow.steps || [], insertionTargetId), [workflow, insertionTargetId]);
+        const composerService = useMemo(() => serviceMap[selectedServiceType] || null, [serviceMap, selectedServiceType]);
+        const activeServiceType = selectedStep?.type || selectedServiceType || services[0]?.service_type || "";
+        const activeService = serviceMap[activeServiceType] || null;
+        const workflowRunBusy = Boolean(runJob && ["pending", "running", "cancelling"].includes(runJob.status));
+        const activeConfig = useMemo(() => {
+          if (!activeService) return {};
+          const base = clone(activeService.default_config || {});
+          const overrides = selectedStep ? (selectedStep.config || {}) : (drafts[activeServiceType] || {});
+          return mergeDeep(base, clone(overrides));
+        }, [activeService, selectedStep, drafts, activeServiceType]);
+        const composerConfig = useMemo(() => {
+          if (!composerService) return {};
+          const base = clone(composerService.default_config || {});
+          return mergeDeep(base, clone(drafts[composerService.service_type] || {}));
+        }, [composerService, drafts]);
+
+        async function api(path, options = {}) {
+          const response = await fetch(path, { headers: { "Content-Type": "application/json", ...(options.headers || {}) }, ...options });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.detail || data.error || response.statusText);
+          return data;
+        }
+
+        async function refresh() {
+          setError("");
+          try {
+            const [healthData, serviceData, workflowData] = await Promise.all([api("/api/health"), api("/api/services"), api("/api/workflows")]);
+            const nextProcessExrDir = healthData.process_exr_dir || "";
+            setProcessExrDir(nextProcessExrDir);
+            setServices(serviceData.items || []);
+            setWorkflows(workflowData.items || []);
+            if (isPlaceholderWorkflow(workflow)) replaceWorkflow(buildEmptyWorkflow(nextProcessExrDir));
+            if (!selectedServiceType && serviceData.items?.length) setSelectedServiceType(serviceData.items[0].service_type);
+          } catch (err) { setError(err.message); }
+        }
+
+        function replaceWorkflow(nextWorkflow, nextPath = workflowPath) {
+          setWorkflow(nextWorkflow);
+          setWorkflowPath(nextPath);
+          setRawText(JSON.stringify(nextWorkflow, null, 2));
+        }
+
+        function selectService(serviceType) {
+          setSelectedServiceType(serviceType);
+          setSelectedStepId("");
+          setInspectorTab("node");
+        }
+
+        function selectStep(stepId) {
+          setSelectedStepId(stepId);
+          setInsertionTargetId(stepId);
+          setInspectorTab("node");
+        }
+
+        function startResize(side, event) {
+          event.preventDefault();
+          const startX = event.clientX;
+          const startLeft = leftWidth;
+          const startRight = rightWidth;
+          function onMove(moveEvent) {
+            if (side === "left") setLeftWidth(clamp(startLeft + moveEvent.clientX - startX, 240, 520));
+            if (side === "right") setRightWidth(clamp(startRight - (moveEvent.clientX - startX), 320, 720));
+          }
+          function onUp() {
+            window.removeEventListener("mousemove", onMove);
+            window.removeEventListener("mouseup", onUp);
+            window.removeEventListener("blur", onUp);
+            document.body.style.cursor = "";
+            document.body.style.userSelect = "";
+          }
+          document.body.style.cursor = "col-resize";
+          document.body.style.userSelect = "none";
+          window.addEventListener("mousemove", onMove);
+          window.addEventListener("mouseup", onUp);
+          window.addEventListener("blur", onUp);
+        }
+
+        function updateWorkflow(mutator) {
+          const nextWorkflow = clone(workflow);
+          mutator(nextWorkflow);
+          replaceWorkflow(nextWorkflow);
+        }
+
+        function updateConfig(param, value) {
+          if (!activeService && !composerService) return;
+          if (selectedStep) {
+            updateWorkflow(doc => {
+              mutateStepById(doc.steps || [], selectedStep.id, target => {
+                target.config = { ...(target.config || {}), [param.id]: value };
+              });
+            });
+            return;
+          }
+          const draftService = composerService || activeService;
+          if (!draftService) return;
+          setDrafts(prev => ({ ...prev, [draftService.service_type]: { ...(prev[draftService.service_type] || {}), [param.id]: value } }));
+        }
+
+        function addServiceToWorkflow(targetId = "", mode = "root") {
+          const service = composerService || (!selectedStep ? activeService : null);
+          if (!service) return;
+          const stepId = uniqueStepId(workflow.steps || [], service.service_type);
+          const nextStep = { id: stepId, type: service.service_type, config: clone(composerConfig), ...(service.service_type === "foreach" ? { steps: [] } : {}) };
+          updateWorkflow(doc => {
+            doc.steps = insertNewStep(doc.steps || [], { targetId, mode, step: nextStep });
+          });
+          setSelectedStepId(stepId);
+          setInsertionTargetId(stepId);
+        }
+
+        function addActiveServiceToWorkflow() {
+          addServiceToWorkflow(insertionTargetId, insertionTargetId ? "child" : "root");
+        }
+
+        function moveStep(stepId, direction) {
+          updateWorkflow(doc => {
+            doc.steps = direction < 0 ? moveStepUpInTree(doc.steps || [], stepId) : moveStepDownInTree(doc.steps || [], stepId);
+          });
+        }
+
+        function promoteStep(stepId) {
+          updateWorkflow(doc => { doc.steps = promoteStepToRoot(doc.steps || [], stepId); });
+        }
+
+        function indentStep(stepId) {
+          updateWorkflow(doc => { doc.steps = nestStepUnderPreviousForeach(doc.steps || [], stepId); });
+        }
+
+        function startDragStep(stepId) {
+          setDragStepId(stepId);
+        }
+
+        function finishDragStep() {
+          setDragStepId("");
+        }
+
+        function dropStep(targetId, mode) {
+          if (!dragStepId) return;
+          updateWorkflow(doc => { doc.steps = moveStepInTree(doc.steps || [], dragStepId, targetId, mode); });
+          setSelectedStepId(dragStepId);
+          setInsertionTargetId(dragStepId);
+          setDragStepId("");
+        }
+
+        function removeStep(stepId = selectedStep?.id) {
+          if (!stepId) return;
+          updateWorkflow(doc => { doc.steps = removeStepFromTree(doc.steps || [], stepId); });
+          if (selectedStepId === stepId) setSelectedStepId("");
+          if (insertionTargetId === stepId) setInsertionTargetId("");
+        }
+
+        function duplicateStep(stepId = selectedStep?.id) {
+          const sourceStep = findStepById(workflow.steps || [], stepId);
+          if (!sourceStep) return;
+          const copyId = uniqueStepId(workflow.steps || [], sourceStep.type);
+          updateWorkflow(doc => { doc.steps = duplicateStepInTree(doc.steps || [], stepId, copyId); });
+          setSelectedStepId(copyId);
+          setInsertionTargetId(copyId);
+        }
+
+        function renameStep(stepId, rawNextId) {
+          if (!stepId) return;
+          const nextId = safeName(rawNextId);
+          if (!nextId) {
+            setError("节点名称不能为空。");
+            return;
+          }
+          if (stepId === nextId) return;
+          if (containsStepId(workflow.steps || [], nextId)) {
+            setError(`节点名称已存在: ${nextId}`);
+            return;
+          }
+          setError("");
+          updateWorkflow(doc => {
+            doc.variables = rewriteStepReferenceStrings(doc.variables || {}, stepId, nextId);
+            doc.steps = renameStepIdInTree(doc.steps || [], stepId, nextId);
+            doc.steps = rewriteStepReferencesInTree(doc.steps || [], stepId, nextId);
+          });
+          if (selectedStepId === stepId) setSelectedStepId(nextId);
+          if (insertionTargetId === stepId) setInsertionTargetId(nextId);
+        }
+
+        async function loadSelected(path) {
+          setBusy(true); setError("");
+          try {
+            const data = await api(`/api/workflows/read?path=${encodeURIComponent(path)}`);
+            replaceWorkflow(data.workflow, path);
+            const firstStepId = flattenStepTree(data.workflow.steps || [])[0]?.id || "";
+            setSelectedStepId(firstStepId);
+            setInsertionTargetId(firstStepId);
+            setResult({ status: "loaded", path: data.path });
+          } catch (err) { setError(err.message); } finally { setBusy(false); }
+        }
+
+        async function createWorkflow() {
+          const name = window.prompt("Workflow 名称", "New Workflow");
+          if (!name) return;
+          setBusy(true); setError("");
+          try {
+            const data = await api("/api/workflows/new", { method: "POST", body: JSON.stringify({ name }) });
+            replaceWorkflow(data.workflow, data.path);
+            setSelectedStepId("");
+            setInsertionTargetId("");
+            await refresh();
+            setResult(data);
+          } catch (err) { setError(err.message); } finally { setBusy(false); }
+        }
+
+        async function cloneWorkflow(sourcePath = workflowPath, sourceName = workflow.name || workflow.id || "workflow") {
+          if (!sourcePath) return;
+          const name = window.prompt("复制为", `${sourceName} Copy`);
+          if (!name) return;
+          setBusy(true); setError("");
+          try {
+            const data = await api("/api/workflows/clone", { method: "POST", body: JSON.stringify({ source_path: sourcePath, name }) });
+            replaceWorkflow(data.workflow, data.path);
+            await refresh();
+            setResult(data);
+          } catch (err) { setError(err.message); } finally { setBusy(false); }
+        }
+
+        async function deleteWorkflow(targetPath = workflowPath, workflowName = workflow.name || workflow.id || "workflow") {
+          if (!targetPath || !window.confirm(`删除 workflow 文件？\n${workflowName}`)) return;
+          setBusy(true); setError("");
+          try {
+            const data = await api(`/api/workflows?path=${encodeURIComponent(targetPath)}`, { method: "DELETE" });
+            if (targetPath === workflowPath) {
+              replaceWorkflow(buildEmptyWorkflow(processExrDir), "process_exr/workflows/user/new_workflow.json");
+              setSelectedStepId("");
+              setInsertionTargetId("");
+            }
+            await refresh();
+            setResult(data);
+          } catch (err) { setError(err.message); } finally { setBusy(false); }
+        }
+
+        async function saveWorkflow() {
+          setBusy(true); setError("");
+          try {
+            const data = await api("/api/workflows/save", { method: "POST", body: JSON.stringify({ path: workflowPath, workflow }) });
+            await refresh();
+            setResult(data);
+          } catch (err) { setError(err.message); } finally { setBusy(false); }
+        }
+
+        async function runWorkflow(dryRun = true) {
+          setBusy(true); setError("");
+          try {
+            const data = await api("/api/workflows/run/async", { method: "POST", body: JSON.stringify({ workflow, workflow_path: workflowPath || null, variables: workflowVariableDefaults(workflow), dry_run: dryRun }) });
+            setRunJob(data);
+            setResult(null);
+            setShowResultPanel(true);
+          } catch (err) { setError(err.message); } finally { setBusy(false); }
+        }
+
+        async function cancelWorkflowRun() {
+          if (!runJob?.job_id) return;
+          setBusy(true); setError("");
+          try {
+            const data = await api(`/api/workflows/run/jobs/${encodeURIComponent(runJob.job_id)}/cancel`, { method: "POST" });
+            setRunJob(data);
+          } catch (err) { setError(err.message); } finally { setBusy(false); }
+        }
+
+        async function previewWorkflow() {
+          setBusy(true); setError("");
+          try {
+            const data = await api("/api/workflows/preview", { method: "POST", body: JSON.stringify({ workflow, workflow_path: workflowPath || null, variables: workflowVariableDefaults(workflow) }) });
+            setResult(data);
+          } catch (err) { setError(err.message); } finally { setBusy(false); }
+        }
+
+        async function runActiveService(dryRun = true) {
+          if (!activeService) return;
+          setBusy(true); setError("");
+          try {
+            const data = await api(`/api/services/${activeService.service_type}/run`, { method: "POST", body: JSON.stringify({ config: activeConfig, dry_run: dryRun }) });
+            setResult(data);
+          } catch (err) { setError(err.message); } finally { setBusy(false); }
+        }
+
+        function applyRawJson() {
+          try {
+            const parsed = JSON.parse(rawText);
+            replaceWorkflow(parsed);
+            setResult({ status: "raw_json_applied" });
+          } catch (err) { setError(err.message); }
+        }
+
+        return (
+          <main className="h-full min-h-0 grid grid-rows-[56px_1fr]">
+            <header className="bg-white border-b border-zinc-200 px-5 flex items-center justify-between">
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="h-8 w-8 grid place-items-center rounded bg-teal-700 text-white"><i className="fa fa-cubes" aria-hidden="true"></i></span>
+                <div className="min-w-0">
+                  <h1 className="text-base font-semibold truncate">process_exr Workbench</h1>
+                  <p className="text-xs text-zinc-500 truncate">统一节点库 · 输入发现 · 处理流水线</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <IconButton title="刷新" icon="fa-refresh" onClick={refresh} />
+                <IconButton title="保存" icon="fa-save" onClick={saveWorkflow} disabled={busy || workflowRunBusy} />
+                <IconButton title="Dry Run" icon="fa-flask" onClick={() => runWorkflow(true)} disabled={busy || workflowRunBusy} />
+                <button title="运行 workflow" onClick={() => runWorkflow(false)} disabled={busy || workflowRunBusy} className="h-9 w-9 rounded bg-teal-700 text-white hover:bg-teal-800 disabled:opacity-50"><i className="fa fa-play" aria-hidden="true"></i></button>
+                {runJob?.job_id && <button title="中止 workflow" onClick={cancelWorkflowRun} disabled={busy || !workflowRunBusy} className="h-9 w-9 rounded border border-red-300 bg-white text-red-700 hover:bg-red-50 disabled:opacity-50"><i className="fa fa-stop" aria-hidden="true"></i></button>}
+              </div>
+            </header>
+
+            <section className="relative min-h-0 grid" style={{ gridTemplateColumns: `${leftWidth}px 1fr ${rightWidth}px` }}>
+              <aside className="min-h-0 bg-white border-r border-zinc-200 overflow-auto scrollbar-thin">
+                <PanelTitle icon="fa-sitemap" text="Workflows" />
+                <div className="px-3 pb-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2 rounded border border-zinc-200 bg-zinc-50 px-3 py-2">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-zinc-700">当前工作流文件</div>
+                      <div className="text-[11px] text-zinc-500">新建在面板层，复制/删除在条目右侧。</div>
+                    </div>
+                    <button onClick={createWorkflow} disabled={busy} className="h-8 rounded bg-teal-700 px-3 text-xs text-white hover:bg-teal-800 disabled:opacity-50"><i className="fa fa-plus mr-1" aria-hidden="true"></i>新建</button>
+                  </div>
+                  <input value={workflowPath} onChange={event => setWorkflowPath(event.target.value)} className="w-full h-9 rounded border border-zinc-300 px-3 text-xs" />
+                  {workflows.map(item => (
+                    <div key={item.path} className={`rounded border px-3 py-2 ${workflowPath === item.path ? "border-teal-600 bg-teal-50" : "border-zinc-200"}`}>
+                      <div className="flex items-start gap-2">
+                        <button onClick={() => loadSelected(item.path)} className="min-w-0 flex-1 text-left">
+                          <div className="text-sm font-medium truncate">{item.name}</div>
+                          <div className="text-xs text-zinc-500 truncate">{item.step_count} steps</div>
+                        </button>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button title="复制 workflow" onClick={event => { event.stopPropagation(); cloneWorkflow(item.path, item.name || item.id || "workflow"); }} disabled={busy} className="h-7 w-7 rounded border border-zinc-300 text-zinc-600 hover:bg-white disabled:opacity-50"><i className="fa fa-copy" aria-hidden="true"></i></button>
+                          <button title="删除 workflow" onClick={event => { event.stopPropagation(); deleteWorkflow(item.path, item.name || item.id || "workflow"); }} disabled={busy} className="h-7 w-7 rounded border border-red-300 text-red-700 hover:bg-red-50 disabled:opacity-50"><i className="fa fa-trash" aria-hidden="true"></i></button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <PanelTitle icon="fa-puzzle-piece" text="节点库" />
+                <div className="px-3 pb-2 grid grid-cols-4 gap-1">
+                  {[["all", "全部"], ["input", "输入"], ["control", "流程控制"], ["process", "处理"]].map(([key, label]) => <button key={key} onClick={() => setNodeFilter(key)} className={`h-8 rounded border px-1 text-xs ${nodeFilter === key ? "border-teal-700 bg-teal-700 text-white" : "border-zinc-300 bg-white text-zinc-600 hover:bg-zinc-50"}`}>{label}</button>)}
+                </div>
+                <div className="px-3 pb-4 space-y-1">
+                  {filteredServices.map(item => (
+                    <button key={item.service_type} onClick={() => selectService(item.service_type)} className={`w-full rounded border px-3 py-2 text-left hover:border-teal-600 hover:bg-teal-50 ${activeServiceType === item.service_type && !selectedStep ? "border-teal-600 bg-teal-50" : "border-zinc-200"}`}>
+                      <div className="flex items-center justify-between gap-2"><span className="text-sm font-medium truncate">{item.label}</span><span className="text-[10px] rounded bg-zinc-100 px-1.5 py-0.5 text-zinc-500">{nodeKindLabels[item.node_kind] || item.node_kind || "节点"}</span></div>
+                      <div className="text-xs text-zinc-500 truncate">{item.service_type}</div>
+                    </button>
+                  ))}
+                </div>
+              </aside>
+              <ResizeHandle side="left" position={leftWidth} onMouseDown={event => startResize("left", event)} />
+
+              <section className="min-h-0 grid grid-rows-[1fr_auto_auto] bg-zinc-50 overflow-hidden">
+                <PipelineView workflow={workflow} services={serviceMap} selectedStepId={selectedStepId} insertionTargetId={insertionTargetId} composerService={composerService} dragStepId={dragStepId} onSelectStep={selectStep} onAdd={addActiveServiceToWorkflow} onInsertAtRoot={() => addServiceToWorkflow("", "root")} onInsertAfter={stepId => addServiceToWorkflow(stepId, "after")} onInsertChild={stepId => addServiceToWorkflow(stepId, "child")} onMoveStep={moveStep} onPromoteStep={promoteStep} onIndentStep={indentStep} onDuplicateStep={duplicateStep} onRemoveStep={removeStep} onStartDrag={startDragStep} onEndDrag={finishDragStep} onDropStep={dropStep} />
+                <RawPanel showRaw={showRaw} setShowRaw={setShowRaw} rawText={rawText} setRawText={setRawText} applyRawJson={applyRawJson} />
+                <ResultPanel result={result} runJob={runJob} expanded={showResultPanel} onToggle={() => setShowResultPanel(value => !value)} />
+              </section>
+              <ResizeHandle side="right" position={rightWidth} onMouseDown={event => startResize("right", event)} />
+
+              <aside className="min-h-0 bg-white border-l border-zinc-200 grid grid-rows-[auto_auto_1fr]">
+                <InspectorHeader activeService={activeService} selectedStep={selectedStep} activeTab={inspectorTab} busy={busy || workflowRunBusy} runStatus={runJob?.status || ""} error={error} />
+                <InspectorTabs active={inspectorTab} onChange={setInspectorTab} />
+                <div className="min-h-0 overflow-auto scrollbar-thin p-4">
+                  {inspectorTab === "node" && <NodeInspector workflow={workflow} services={serviceMap} activeService={activeService} activeConfig={activeConfig} composerService={composerService} selectedStep={selectedStep} insertionTargetStep={insertionTargetStep} onChange={updateConfig} onRenameStep={renameStep} busy={busy} />}
+                  {inspectorTab === "workflow" && <WorkflowVariablesPanel workflow={workflow} workflowPath={workflowPath} onChange={updateWorkflow} onPreview={previewWorkflow} busy={busy} />}
+                </div>
+              </aside>
+            </section>
+          </main>
+        );
+      }
+
+      function WorkflowVariablesPanel({ workflow, workflowPath, onChange, onPreview, busy }) {
+        const variables = workflow.variables || {};
+        const entries = Object.entries(variables);
+        function setWorkflowField(field, value) {
+          onChange(doc => {
+            doc[field] = value;
+          });
+        }
+        function setVariable(key, value) {
+          onChange(doc => {
+            doc.variables = { ...(doc.variables || {}) };
+            doc.variables[key] = { default: parseLooseValue(value) };
+          });
+        }
+        function setVariableDefault(key, value) {
+          onChange(doc => {
+            doc.variables = { ...(doc.variables || {}) };
+            doc.variables[key] = { default: value };
+          });
+        }
+        function setVariableKind(key, nextKind) {
+          const currentValue = variableDefaultValue(variables[key]);
+          setVariableDefault(key, coerceValueKind(currentValue, nextKind));
+        }
+        function renameVariable(oldKey, newKey) {
+          const cleanKey = safeVariableName(newKey);
+          if (!cleanKey || cleanKey === oldKey) return;
+          onChange(doc => {
+            const next = {};
+            for (const [key, value] of Object.entries(doc.variables || {})) next[key === oldKey ? cleanKey : key] = value;
+            doc.variables = next;
+          });
+        }
+        function addVariable() {
+          onChange(doc => {
+            doc.variables = { ...(doc.variables || {}) };
+            let index = Object.keys(doc.variables).length + 1;
+            let key = `var_${index}`;
+            while (doc.variables[key]) { index += 1; key = `var_${index}`; }
+            doc.variables[key] = { default: "" };
+          });
+        }
+        function removeVariable(key) {
+          onChange(doc => {
+            const next = { ...(doc.variables || {}) };
+            delete next[key];
+            doc.variables = next;
+          });
+        }
+        return <div className="space-y-4"><section className="rounded border border-zinc-200 bg-zinc-50 p-3"><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-sm font-semibold">Workflow 设置</h2><p className="mt-1 text-xs text-zinc-500">这里编辑 workflow 元信息和全局变量；节点 tab 只保留参数配置。</p></div><button onClick={onPreview} disabled={busy} className="h-8 rounded border border-zinc-300 px-3 text-xs text-zinc-700 hover:bg-white disabled:opacity-50"><i className="fa fa-eye mr-1" aria-hidden="true"></i>预览</button></div><div className="mt-3 space-y-3"><label className="block"><span className="mb-1 block text-xs font-medium text-zinc-600">Workflow 名称</span><input value={workflow.name || ""} onChange={event => setWorkflowField("name", event.target.value)} className="h-9 w-full rounded border border-zinc-300 px-3 text-sm outline-none focus:border-teal-600" /></label><label className="block"><span className="mb-1 block text-xs font-medium text-zinc-600">Workflow ID</span><input value={workflow.id || ""} onChange={event => setWorkflowField("id", safeName(event.target.value))} className="h-9 w-full rounded border border-zinc-300 px-3 font-mono text-sm outline-none focus:border-teal-600" /></label><label className="block"><span className="mb-1 block text-xs font-medium text-zinc-600">描述</span><textarea value={workflow.description || ""} onChange={event => setWorkflowField("description", event.target.value)} className="min-h-[88px] w-full rounded border border-zinc-300 px-3 py-2 text-sm outline-none focus:border-teal-600" /></label><div><div className="mb-1 text-xs font-medium text-zinc-600">文件路径</div><div className="rounded border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-600 select-text break-all">{workflowPath || "未保存"}</div></div></div></section><div className="flex items-center justify-between gap-3"><div><h2 className="text-sm font-semibold">Workflow 变量</h2><p className="mt-1 text-xs text-zinc-500">保留少量全局变量即可，路径变量现在默认是绝对路径。</p></div><button onClick={addVariable} className="h-8 w-8 rounded border border-zinc-300 text-zinc-700 hover:bg-zinc-50" title="新增变量"><i className="fa fa-plus" aria-hidden="true"></i></button></div><div className="space-y-3">{entries.map(([key, definition]) => { const value = variableDefaultValue(definition); const kind = getValueKind(value); return <section key={key} className="rounded border border-zinc-200 bg-white p-3 shadow-sm"><div className="grid grid-cols-[1fr_108px_28px] gap-2"><input value={key} onChange={event => renameVariable(key, event.target.value)} className="h-9 min-w-0 rounded border border-zinc-300 px-3 text-sm font-mono" /><select value={kind} onChange={event => setVariableKind(key, event.target.value)} className="h-9 rounded border border-zinc-300 px-2 text-xs"><option value="string">文本</option><option value="number">数字</option><option value="boolean">布尔</option><option value="array">列表</option><option value="object">对象</option></select><button onClick={() => removeVariable(key)} className="h-9 rounded border border-zinc-300 text-zinc-500 hover:bg-zinc-50" title="删除变量"><i className="fa fa-times" aria-hidden="true"></i></button></div><div className="mt-3"><ValueEditor kind={kind} value={value} onChange={nextValue => setVariableDefault(key, nextValue)} allowReference={false} suggestions={[]} placeholder="变量默认值" /></div></section>; })}</div></div>;
+      }
+
+      function PipelineView({ workflow, services, selectedStepId, insertionTargetId, composerService, dragStepId, onSelectStep, onAdd, onInsertAtRoot, onInsertAfter, onInsertChild, onMoveStep, onPromoteStep, onIndentStep, onDuplicateStep, onRemoveStep, onStartDrag, onEndDrag, onDropStep }) {
+        const steps = workflow.steps || [];
+        const insertionTarget = findStepById(steps, insertionTargetId);
+        const addLabel = insertionTarget?.type === "foreach" ? `添加到 ${insertionTarget.id}` : "添加到末尾";
+        return <div className="min-h-0 overflow-auto scrollbar-thin p-5"><div className="mb-4 flex flex-wrap items-center justify-between gap-3"><div className="min-w-0"><h2 className="text-lg font-semibold truncate">{workflow.name || workflow.id || "Workflow"}</h2><p className="text-sm text-zinc-500 truncate">{workflow.description || `${flattenStepTree(steps).length} 个节点`}</p></div><div className="flex flex-wrap items-center gap-2">{composerService ? <span className="inline-flex items-center gap-2 rounded-full border border-teal-200 bg-teal-50 px-3 py-1 text-xs text-teal-900"><i className="fa fa-magic" aria-hidden="true"></i>待插入节点: {composerService.label}</span> : <span className="text-xs text-zinc-500">左侧选择节点后，可在流程图里直接插入。</span>}<button onClick={insertionTarget?.type === "foreach" ? onAdd : onInsertAtRoot} disabled={!composerService} className="h-9 rounded bg-teal-700 px-3 text-sm text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50"><i className="fa fa-plus mr-1" aria-hidden="true"></i>{addLabel}</button></div></div><div className="relative node-rail space-y-4 max-w-6xl">{dragStepId && <div onDragOver={event => event.preventDefault()} onDrop={event => { event.preventDefault(); onDropStep("", "root"); }} className="rounded border border-dashed border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">拖到这里，提升为顶层末尾</div>}{steps.length === 0 && <div className="rounded border border-dashed border-zinc-300 bg-white px-4 py-10 text-center text-sm text-zinc-500">左侧选择节点，之后可直接在这里插到末尾、插到节点后面，或插入 foreach 子节点。</div>}{renderStepTree(steps, services, { selectedStepId, insertionTargetId, composerService, dragStepId, onSelectStep, onInsertAfter, onInsertChild, onMoveStep, onPromoteStep, onIndentStep, onDuplicateStep, onRemoveStep, onStartDrag, onEndDrag, onDropStep })}</div></div>;
+      }
+
+      function renderStepTree(steps, services, context, depth = 0, prefix = []) {
+        return (steps || []).map((step, index) => {
+          const service = services[step.type] || {};
+          const active = context.selectedStepId === step.id;
+          const isInsertTarget = !active && context.insertionTargetId === step.id;
+          const children = step.type === "foreach" ? (step.steps || []) : [];
+          const numbering = [...prefix, index + 1].join(".");
+          const canInsert = Boolean(context.composerService);
+          const canIndent = index > 0 && (steps[index - 1]?.type === "foreach");
+          const dropMode = step.type === "foreach" ? "child" : "after";
+          return <div key={step.id} className="space-y-3" style={{ marginLeft: depth ? `${depth * 24}px` : undefined }}><div role="button" tabIndex={0} draggable onDragStart={event => { event.stopPropagation(); context.onStartDrag(step.id); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", step.id); }} onDragEnd={() => context.onEndDrag()} onDragOver={event => { if (context.dragStepId && context.dragStepId !== step.id) event.preventDefault(); }} onDrop={event => { if (!context.dragStepId || context.dragStepId === step.id) return; event.preventDefault(); event.stopPropagation(); context.onDropStep(step.id, dropMode); }} onClick={() => context.onSelectStep(step.id)} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); context.onSelectStep(step.id); } }} className={`relative z-10 rounded border bg-white p-4 text-left shadow-sm transition hover:border-teal-600 ${active ? "border-teal-600 ring-2 ring-teal-100" : isInsertTarget ? "border-amber-400 ring-2 ring-amber-100" : "border-zinc-200"} ${context.dragStepId === step.id ? "opacity-60" : ""}`}><div className="flex flex-wrap items-start gap-4"><span className={`min-h-12 min-w-12 rounded grid place-items-center px-2 text-sm font-semibold ${active ? "bg-teal-700 text-white" : "bg-zinc-100 text-zinc-600"}`}>{numbering}</span><div className="min-w-0 flex-1"><div className="flex flex-wrap items-start justify-between gap-3"><div className="min-w-0 flex-1"><div className="text-base font-semibold break-all leading-6 select-text">{step.id}</div><div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-zinc-500"><span className="max-w-full break-words">{service.label || step.type}</span><span className="inline-flex items-center gap-1 rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] text-zinc-600"><i className={`fa ${step.type === "foreach" ? "fa-repeat" : "fa-cog"}`} aria-hidden="true"></i>{step.type}</span>{step.type === "foreach" && <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] text-amber-800">子节点 {children.length}</span>}{context.dragStepId && context.dragStepId !== step.id && <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2 py-0.5 text-[11px] text-sky-700">拖到此处{step.type === "foreach" ? "进入子节点" : "插到后面"}</span>}</div></div><div className="flex shrink-0 flex-wrap justify-end gap-2">{canInsert && <button type="button" onClick={event => { event.stopPropagation(); context.onInsertAfter(step.id); }} className="h-8 rounded border border-teal-200 bg-teal-50 px-2.5 text-xs text-teal-900 hover:bg-teal-100"><i className="fa fa-plus mr-1" aria-hidden="true"></i>后插</button>}{canInsert && step.type === "foreach" && <button type="button" onClick={event => { event.stopPropagation(); context.onInsertChild(step.id); }} className="h-8 rounded border border-amber-200 bg-amber-50 px-2.5 text-xs text-amber-900 hover:bg-amber-100"><i className="fa fa-level-down mr-1" aria-hidden="true"></i>子节点</button>}<button type="button" onClick={event => { event.stopPropagation(); context.onDuplicateStep(step.id); }} className="h-8 rounded border border-zinc-300 px-2.5 text-xs text-zinc-600 hover:bg-zinc-50"><i className="fa fa-copy mr-1" aria-hidden="true"></i>复制</button><button type="button" onClick={event => { event.stopPropagation(); context.onRemoveStep(step.id); }} className="h-8 rounded border border-red-300 px-2.5 text-xs text-red-700 hover:bg-red-50"><i className="fa fa-trash mr-1" aria-hidden="true"></i>删除</button><button type="button" onClick={event => { event.stopPropagation(); context.onMoveStep(step.id, -1); }} className="h-8 rounded border border-zinc-300 px-2 text-xs text-zinc-600 hover:bg-zinc-50" title="上移"><i className="fa fa-arrow-up" aria-hidden="true"></i></button><button type="button" onClick={event => { event.stopPropagation(); context.onMoveStep(step.id, 1); }} className="h-8 rounded border border-zinc-300 px-2 text-xs text-zinc-600 hover:bg-zinc-50" title="下移"><i className="fa fa-arrow-down" aria-hidden="true"></i></button>{canIndent && <button type="button" onClick={event => { event.stopPropagation(); context.onIndentStep(step.id); }} className="h-8 rounded border border-zinc-300 px-2.5 text-xs text-zinc-600 hover:bg-zinc-50"><i className="fa fa-level-down mr-1" aria-hidden="true"></i>缩进</button>}{depth > 0 && <button type="button" onClick={event => { event.stopPropagation(); context.onPromoteStep(step.id); }} className="h-8 rounded border border-zinc-300 px-2.5 text-xs text-zinc-600 hover:bg-zinc-50"><i className="fa fa-level-up mr-1" aria-hidden="true"></i>顶层</button>}</div></div><p className="mt-3 break-words text-sm leading-6 text-zinc-600">{service.description || ""}</p></div></div><div className="mt-4 grid gap-3 md:grid-cols-2">{renderPortGroup("输入口", service.inputs || [], "input")}{renderPortGroup("输出口", service.outputs || [], "output")}</div></div>{children.length > 0 && <div className="ml-7 border-l-2 border-dashed border-zinc-200 pl-4">{renderStepTree(children, services, context, depth + 1, [...prefix, index + 1])}</div>}</div>;
+        });
+      }
+
+      function renderPortGroup(title, items, side) {
+        return <section className="rounded border border-zinc-200 bg-zinc-50 p-3"><div className="text-xs font-semibold text-zinc-700">{title}</div><div className="mt-2 flex flex-wrap gap-2">{items.length ? items.map(item => <span key={`${side}-${item.id}`} className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-[11px] ${side === "input" ? "border-amber-200 bg-amber-50 text-amber-900" : "border-teal-200 bg-teal-50 text-teal-900"}`}><span className={`h-2 w-2 rounded-full ${side === "input" ? "bg-amber-500" : "bg-teal-600"}`}></span><span className="font-mono select-text">{item.id}</span><span className="text-zinc-500">{item.kind}</span></span>) : <span className="text-xs text-zinc-500">无</span>}</div></section>;
+      }
+
+      function InspectorTabs({ active, onChange }) {
+        const tabs = [["node", "节点参数"], ["workflow", "Workflow"]];
+        return <div className="grid grid-cols-2 gap-1 border-b border-zinc-200 bg-white px-3 py-2">{tabs.map(([key, label]) => <button key={key} onClick={() => onChange(key)} className={`h-8 rounded text-xs font-medium ${active === key ? "bg-teal-700 text-white" : "border border-zinc-300 text-zinc-600 hover:bg-zinc-50"}`}>{label}</button>)}</div>;
+      }
+
+      function NodeInspector({ workflow, services, activeService, activeConfig, composerService, selectedStep, insertionTargetStep, onChange, onRenameStep, busy }) {
+        if (!activeService) return <div className="rounded border border-zinc-200 bg-zinc-50 p-4 text-sm text-zinc-500">选择一个节点开始配置。</div>;
+        const [draftStepId, setDraftStepId] = useState(selectedStep?.id || "");
+        useEffect(() => { setDraftStepId(selectedStep?.id || ""); }, [selectedStep?.id]);
+        return <div className="space-y-4">{composerService && !selectedStep && <div className="rounded border border-teal-200 bg-teal-50 px-3 py-2 text-xs text-teal-900">当前待插入节点: {composerService.label} ({composerService.service_type})。节点操作请直接在流程图卡片上执行。</div>}{selectedStep && <section className="rounded border border-zinc-200 bg-zinc-50 p-3"><div className="mb-3"><h3 className="text-sm font-semibold">节点名称</h3><p className="mt-1 text-xs text-zinc-500">修改后会同步更新 workflow 里对该节点的 `steps.xxx` 引用。</p></div><div className="grid grid-cols-[1fr_auto] gap-2"><input value={draftStepId} onChange={event => setDraftStepId(event.target.value)} className="h-9 min-w-0 rounded border border-zinc-300 px-3 font-mono text-sm outline-none focus:border-teal-600" placeholder="节点名称" /><button type="button" onClick={() => onRenameStep(selectedStep.id, draftStepId)} disabled={busy || !draftStepId.trim()} className="h-9 rounded border border-zinc-300 px-3 text-xs text-zinc-700 hover:bg-white disabled:opacity-50"><i className="fa fa-pencil mr-1" aria-hidden="true"></i>应用</button></div></section>}<ParamForm service={activeService} config={activeConfig} workflow={workflow} currentStepId={selectedStep?.id || insertionTargetStep?.id || ""} services={services} onChange={onChange} /><NodeOutputs service={activeService} stepId={selectedStep?.id || insertionTargetStep?.id} /></div>;
+      }
+
+      function NodeOutputs({ service, stepId }) {
+        const outputs = service.outputs || [];
+        const inputs = service.inputs || [];
+        const summaryHints = getSummaryHints(service.service_type);
+        const stepRef = stepId || "当前节点id";
+        return <section className="rounded border border-zinc-200 p-3"><div className="mb-3 flex items-center justify-between gap-2"><h3 className="text-sm font-semibold">节点说明</h3><span className="rounded-full bg-zinc-100 px-2 py-1 text-[10px] uppercase tracking-wide text-zinc-600">{service.mutation_mode}</span></div><div className="space-y-4"><ContractSection title="输入要求" emptyText="无显式输入资源">{inputs.map(input => <ContractSpecCard key={`input-${input.id}`} title={input.id} subtitle={input.kind} description={input.description || describeInputSpec(input)} />)}</ContractSection><ContractSection title="输出资源" emptyText="无显式输出资源">{outputs.map(output => <ContractSpecCard key={`output-${output.id}`} title={output.id} subtitle={output.kind} description={output.description || describeOutputSpec(output)} reference={hasDirectOutputReference(output) ? `{{steps.${stepRef}.outputs.${output.id}.path}}` : ""} />)}</ContractSection><ContractSection title="常用引用" emptyText="当前节点没有额外 summary 字段">{summaryHints.map(hint => <ContractSpecCard key={`${hint.path}-${hint.label}`} title={`summary.${hint.path}`} subtitle={hint.valueKind || "value"} description={hint.label} reference={`{{steps.${stepRef}.summary.${hint.path}}}`} />)}</ContractSection></div></section>;
+      }
+
+      function ContractSection({ title, emptyText, children, collapsible = false, defaultOpen = true }) {
+        const items = React.Children.toArray(children).filter(Boolean);
+        const body = <div className="space-y-2">{items.length ? items : <div className="rounded border border-dashed border-zinc-200 px-3 py-2 text-xs text-zinc-500">{emptyText}</div>}</div>;
+        if (!collapsible) return <section><div className="mb-2 text-xs font-semibold text-zinc-700">{title}</div>{body}</section>;
+        return <details open={defaultOpen} className="rounded border border-zinc-200 bg-zinc-50 px-3 py-2"><summary className="cursor-pointer text-xs font-semibold text-zinc-700">{title}</summary><div className="mt-3">{body}</div></details>;
+      }
+
+      function ContractSpecCard({ title, subtitle, description, reference }) {
+        return <div className="rounded border border-zinc-200 bg-zinc-50 px-3 py-2.5"><div className="flex items-start justify-between gap-2"><div className="min-w-0"><div className="text-xs font-semibold text-zinc-800 select-text">{title}</div>{subtitle && <div className="mt-0.5 text-[10px] uppercase tracking-wide text-zinc-500">{subtitle}</div>}</div></div>{description && <div className="mt-2 text-xs leading-5 text-zinc-600">{description}</div>}{reference && <div className="mt-2"><CopyableCode text={reference} /></div>}</div>;
+      }
+
+      function ParamForm({ service, config, workflow, currentStepId, services, onChange }) {
+        const params = service.params || [];
+        return <div className="space-y-3">{Object.keys(groupLabels).map(group => { const groupParams = params.filter(param => (param.group || "basic") === group); if (!groupParams.length) return null; const body = <div className="space-y-3 pt-3">{groupParams.map(param => <ParamField key={param.id} param={param} value={config[param.id]} workflow={workflow} currentStepId={currentStepId} service={service} services={services} onChange={value => onChange(param, value)} />)}</div>; if (group === "advanced" || group === "debug") return <details key={group} className="rounded border border-zinc-200 px-3 pb-3"><summary className="cursor-pointer py-3 text-sm font-semibold">{groupLabels[group]}</summary>{body}</details>; return <section key={group} className="rounded border border-zinc-200 p-3"><h3 className="text-sm font-semibold">{groupLabels[group]}</h3>{body}</section>; })}</div>;
+      }
+
+      function ParamField({ param, value, workflow, currentStepId, service, services, onChange }) {
+        const baseClass = "w-full rounded border border-zinc-300 px-3 text-sm outline-none focus:border-teal-600";
+        const suggestions = getParamSuggestions({ workflow, currentStepId, service, services, param });
+        const editorKey = `${service.service_type}:${currentStepId || "draft"}:${param.id}`;
+        const showSuggestions = suggestions.length > 0 && !(param.param_type === "array" || param.param_type === "object");
+        return <label className="block"><span className="mb-1 flex items-center justify-between gap-2"><span className="text-xs font-medium text-zinc-600">{param.label}{param.required ? " *" : ""}</span><span className="text-[10px] text-zinc-400">{param.id}</span></span>{param.control === "checkbox" ? <button type="button" onClick={() => onChange(!Boolean(value))} className={`h-8 w-14 rounded border ${value ? "border-teal-700 bg-teal-700 text-white" : "border-zinc-300 bg-white text-zinc-500"}`}><i className={`fa ${value ? "fa-check" : "fa-times"}`} aria-hidden="true"></i></button> : param.control === "select" ? <select value={value ?? ""} onChange={event => onChange(event.target.value)} className={`${baseClass} h-9`}>{(param.enum_values || []).map(option => <option key={option} value={option}>{option}</option>)}</select> : (param.param_type === "array" || param.param_type === "object") ? <ValueEditor key={editorKey} kind={param.param_type === "array" ? "array" : "object"} value={value} onChange={onChange} allowReference={true} suggestions={suggestions} placeholder={param.placeholder || ""} /> : <input type={param.control === "number" ? "number" : "text"} value={value ?? ""} min={param.minimum ?? undefined} max={param.maximum ?? undefined} step={param.step ?? undefined} placeholder={param.placeholder || ""} onChange={event => onChange(parseScalarValue(event.target.value, param.param_type))} className={`${baseClass} h-9`} />}{showSuggestions && <SuggestionChips suggestions={suggestions} onApply={nextValue => onChange(nextValue)} />}{param.description && <span className="mt-1 block text-xs text-zinc-500">{param.description}</span>}</label>;
+      }
+
+      function ValueEditor({ kind, value, onChange, allowReference, suggestions, placeholder }) {
+        if (kind === "boolean") return <button type="button" onClick={() => onChange(!Boolean(value))} className={`h-9 w-16 rounded border text-sm ${value ? "border-teal-700 bg-teal-700 text-white" : "border-zinc-300 bg-white text-zinc-500"}`}>{value ? "True" : "False"}</button>;
+        if (kind === "number") return <input type="number" value={value ?? ""} onChange={event => onChange(event.target.value === "" ? null : Number(event.target.value))} className="h-9 w-full rounded border border-zinc-300 px-3 text-sm outline-none focus:border-teal-600" placeholder={placeholder || "数字值"} />;
+        if (kind === "array") return <ArrayEditor value={value} onChange={onChange} allowReference={allowReference} suggestions={suggestions} placeholder={placeholder} />;
+        if (kind === "object") return <ObjectEditor value={value} onChange={onChange} allowReference={allowReference} suggestions={suggestions} placeholder={placeholder} />;
+        return <input value={value ?? ""} onChange={event => onChange(event.target.value)} className="h-9 w-full rounded border border-zinc-300 px-3 text-sm outline-none focus:border-teal-600" placeholder={placeholder || "文本值"} />;
+      }
+
+      function ArrayEditor({ value, onChange, allowReference, suggestions, placeholder }) {
+        const canListEdit = canUseSimpleListEditor(value);
+        const [mode, setMode] = useState(getStructuredEditorMode("array", value, allowReference));
+        const modes = [allowReference && { id: "reference", label: "引用" }, { id: "list", label: "列表" }, { id: "json", label: "JSON" }].filter(Boolean);
+        function switchMode(nextMode) {
+          setMode(nextMode);
+          if (nextMode === "reference") onChange(typeof value === "string" ? value : "");
+          if (nextMode === "list") onChange(canUseSimpleListEditor(value) ? value.map(item => item == null ? "" : String(item)) : []);
+          if (nextMode === "json") onChange(Array.isArray(value) ? value : []);
+        }
+        return <div className="space-y-2"><ModeSwitch value={mode} options={modes} onChange={switchMode} />{mode === "reference" ? <ReferenceEditor value={typeof value === "string" ? value : ""} onChange={onChange} placeholder={placeholder || "{{steps.some_node.summary.items}}"} suggestions={suggestions} /> : mode === "list" ? <SimpleListEditor value={Array.isArray(value) ? value.map(item => item == null ? "" : String(item)) : []} onChange={onChange} placeholder={placeholder || "列表项"} /> : <textarea value={formatStructuredValue(value, "array")} onChange={event => onChange(parseStructuredValue(event.target.value, "array"))} className="min-h-[120px] w-full rounded border border-zinc-300 px-3 py-2 font-mono text-xs outline-none focus:border-teal-600" spellCheck="false" />}</div>;
+      }
+
+      function ObjectEditor({ value, onChange, allowReference, suggestions, placeholder }) {
+        const [mode, setMode] = useState(getStructuredEditorMode("object", value, allowReference));
+        function switchMode(nextMode) {
+          setMode(nextMode);
+          if (nextMode === "reference") onChange(typeof value === "string" ? value : "");
+          if (nextMode === "json") onChange(typeof value === "object" && value !== null && !Array.isArray(value) ? value : {});
+        }
+        return <div className="space-y-2"><ModeSwitch value={mode} options={[allowReference && { id: "reference", label: "引用" }, { id: "json", label: "JSON" }].filter(Boolean)} onChange={switchMode} />{mode === "reference" ? <ReferenceEditor value={typeof value === "string" ? value : ""} onChange={onChange} placeholder={placeholder || "{{steps.some_node.summary.object}}"} suggestions={suggestions} /> : <textarea value={formatStructuredValue(value, "object")} onChange={event => onChange(parseStructuredValue(event.target.value, "object"))} className="min-h-[120px] w-full rounded border border-zinc-300 px-3 py-2 font-mono text-xs outline-none focus:border-teal-600" spellCheck="false" />}</div>;
+      }
+
+      function ModeSwitch({ value, options, onChange }) {
+        return <div className="grid gap-1" style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}>{options.map(option => <button key={option.id} type="button" onClick={() => onChange(option.id)} className={`h-8 rounded border text-xs ${value === option.id ? "border-teal-700 bg-teal-700 text-white" : "border-zinc-300 bg-white text-zinc-600 hover:bg-zinc-50"}`}>{option.label}</button>)}</div>;
+      }
+
+      function ReferenceEditor({ value, onChange, placeholder, suggestions }) {
+        return <div className="space-y-2"><textarea value={value} onChange={event => onChange(event.target.value)} className="min-h-[72px] w-full rounded border border-zinc-300 px-3 py-2 font-mono text-xs outline-none focus:border-teal-600 select-text" placeholder={placeholder} spellCheck="false" />{suggestions.length > 0 && <SuggestionChips suggestions={suggestions} onApply={nextValue => onChange(nextValue)} />}</div>;
+      }
+
+      function SimpleListEditor({ value, onChange, placeholder }) {
+        const items = Array.isArray(value) ? value : [];
+        function updateItem(index, nextValue) {
+          const next = [...items];
+          next[index] = nextValue;
+          onChange(next);
+        }
+        function addItem() {
+          onChange([...(items || []), ""]);
+        }
+        function removeItem(index) {
+          onChange(items.filter((_, itemIndex) => itemIndex !== index));
+        }
+        return <div className="space-y-2">{items.length === 0 && <div className="rounded border border-dashed border-zinc-200 px-3 py-2 text-xs text-zinc-500">当前列表为空，点击下方新增一项。</div>}{items.map((item, index) => <div key={index} className="grid grid-cols-[1fr_28px] gap-2"><input value={item} onChange={event => updateItem(index, event.target.value)} className="h-9 min-w-0 rounded border border-zinc-300 px-3 text-sm outline-none focus:border-teal-600" placeholder={placeholder} /><button type="button" onClick={() => removeItem(index)} className="h-9 rounded border border-zinc-300 text-zinc-500 hover:bg-zinc-50"><i className="fa fa-times" aria-hidden="true"></i></button></div>)}<button type="button" onClick={addItem} className="h-8 rounded border border-zinc-300 px-3 text-xs text-zinc-700 hover:bg-zinc-50"><i className="fa fa-plus mr-1" aria-hidden="true"></i>新增列表项</button></div>;
+      }
+
+      function SuggestionChips({ suggestions, onApply }) {
+        return <div className="mt-2 flex flex-wrap gap-1.5"><span className="text-[10px] text-zinc-400">快捷引用</span>{suggestions.slice(0, 6).map(item => <button key={`${item.label}-${item.value}`} type="button" onClick={() => onApply(item.value)} className="inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 px-2 py-1 text-[11px] text-teal-900 hover:bg-teal-100"><span className="font-mono">{item.label}</span></button>)}</div>;
+      }
+
+      function CopyableCode({ text }) {
+        async function copyText() {
+          try {
+            if (navigator.clipboard?.writeText) {
+              await navigator.clipboard.writeText(text);
+              return;
+            }
+          } catch (_) {}
+          window.prompt("复制以下内容", text);
+        }
+        return <div className="flex items-start gap-2"><pre className="min-w-0 flex-1 overflow-auto rounded border border-zinc-200 bg-white px-2.5 py-2 font-mono text-[11px] leading-5 text-zinc-800 select-text whitespace-pre-wrap">{text}</pre><button type="button" onClick={copyText} className="h-8 rounded border border-zinc-300 px-2 text-xs text-zinc-600 hover:bg-zinc-50"><i className="fa fa-copy" aria-hidden="true"></i></button></div>;
+      }
+
+      function RawPanel({ showRaw, setShowRaw, rawText, setRawText, applyRawJson }) {
+        return <div className="border-t border-zinc-200 bg-white"><button onClick={() => setShowRaw(!showRaw)} className="flex h-10 w-full items-center justify-between px-4 text-sm font-semibold hover:bg-zinc-50"><span><i className="fa fa-code mr-2 text-zinc-500" aria-hidden="true"></i>Raw JSON</span><i className={`fa ${showRaw ? "fa-chevron-down" : "fa-chevron-up"}`} aria-hidden="true"></i></button>{showRaw && <div className="grid h-64 grid-rows-[1fr_auto] border-t border-zinc-200"><textarea value={rawText} onChange={event => setRawText(event.target.value)} spellCheck="false" className="h-full resize-none bg-zinc-950 p-4 font-mono text-xs leading-5 text-zinc-100 outline-none scrollbar-thin" /><div className="border-t border-zinc-800 bg-zinc-900 p-2 text-right"><button onClick={applyRawJson} className="h-8 rounded bg-white px-3 text-xs text-zinc-900 hover:bg-zinc-100"><i className="fa fa-check mr-1" aria-hidden="true"></i>应用 JSON</button></div></div>}</div>;
+      }
+
+      function InspectorHeader({ activeService, selectedStep, activeTab, busy, runStatus, error }) {
+        const title = activeTab === "workflow" ? "Workflow" : (selectedStep ? selectedStep.id : (activeService?.label || "节点"));
+        const description = activeTab === "workflow" ? "编辑 workflow 名称、描述和全局变量" : (activeService?.description || "选择节点");
+        const busyLabel = runStatus ? runStatus : (busy ? "working" : "");
+        return <div className="border-b border-zinc-200 px-4 py-3"><div className="flex items-start justify-between gap-3"><div className="min-w-0"><h2 className="text-sm font-semibold truncate">{title}</h2><p className="text-xs text-zinc-500 truncate">{description}</p></div>{busyLabel && <span className="text-xs capitalize text-teal-700">{busyLabel}</span>}</div>{error && <div className="mt-2 rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{error}</div>}</div>;
+      }
+
+      function ResultPanel({ result, runJob, expanded, onToggle }) {
+        const hasContent = Boolean(result || runJob);
+        const events = runJob?.events || [];
+        const progress = getRunProgress(runJob);
+        const activeRun = Boolean(runJob && ["pending", "running", "cancelling"].includes(runJob.status));
+        return <div className="border-t border-zinc-200 bg-white text-xs"><button type="button" onClick={onToggle} className="flex min-h-10 w-full items-center justify-between gap-3 px-4 py-2 text-left hover:bg-zinc-50"><div className="min-w-0"><span className="font-semibold"><i className="fa fa-terminal mr-2 text-teal-700" aria-hidden="true"></i>运行结果</span>{runJob && <span className="ml-3 inline-flex items-center rounded-full border border-zinc-300 px-2 py-0.5 text-[11px] text-zinc-600">{runJob.status}</span>}{progress.caption && <span className="ml-2 text-[11px] text-zinc-500">{progress.caption}</span>}</div><span className="inline-flex h-7 w-7 items-center justify-center rounded border border-zinc-300 text-zinc-600"><i className={`fa ${expanded ? "fa-chevron-down" : "fa-chevron-up"}`} aria-hidden="true"></i></span></button>{expanded && hasContent && <div className="border-t border-zinc-200 px-4 py-3"><div className="mb-3"><div className="mb-1 flex items-center justify-between gap-3"><span className="text-[11px] font-medium text-zinc-700">{progress.label}</span><span className="text-[11px] text-zinc-500">{progress.percentText}</span></div><div className="h-2 overflow-hidden rounded-full bg-zinc-200"><div className={`h-full rounded-full bg-teal-600 transition-all duration-300 ${activeRun ? "animate-pulse" : ""}`} style={{ width: `${progress.percent}%` }}></div></div>{progress.detail && <div className="mt-1 text-[11px] text-zinc-500">{progress.detail}</div>}</div><div className="mb-2 flex flex-wrap gap-4 text-[11px] text-zinc-500"><span>任务: {runJob?.job_id || "-"}</span>{runJob?.started_at && <span>开始: {runJob.started_at}</span>}{runJob?.finished_at && <span>结束: {runJob.finished_at}</span>}</div><div className="max-h-40 space-y-1 overflow-auto rounded border border-zinc-200 bg-zinc-50 p-2 scrollbar-thin">{events.length ? events.map(event => <div key={`${event.sequence}-${event.timestamp}`} className="grid grid-cols-[52px_1fr] gap-2 rounded px-2 py-1"><span className="text-[10px] text-zinc-400">#{event.sequence}</span><div><div className="text-[11px] text-zinc-800">{event.message || event.type}</div><div className="text-[10px] text-zinc-400">{event.timestamp}</div></div></div>) : <div className="px-2 py-1 text-zinc-500">暂无运行事件</div>}</div></div>}</div>;
+      }
+
+      function ResizeHandle({ side, position, onMouseDown }) {
+        const style = side === "left" ? { left: `${position}px` } : { right: `${position}px` };
+        return <div onMouseDown={onMouseDown} style={style} className="absolute top-0 bottom-0 z-20 w-2 -translate-x-1 cursor-col-resize"><div className="mx-auto h-full w-px bg-transparent hover:bg-teal-500"></div></div>;
+      }
+
+      function PanelTitle({ icon, text }) {
+        return <div className="sticky top-0 z-10 bg-white px-3 py-3 border-b border-zinc-200 flex items-center gap-2"><i className={`fa ${icon} text-teal-700`} aria-hidden="true"></i><h2 className="text-sm font-semibold">{text}</h2></div>;
+      }
+
+      function IconButton({ title, icon, onClick, disabled, danger }) {
+        return <button title={title} onClick={onClick} disabled={disabled} className={`h-9 w-9 rounded border bg-white hover:bg-zinc-50 disabled:opacity-50 ${danger ? "border-red-300 text-red-700" : "border-zinc-300 text-zinc-700"}`}><i className={`fa ${icon}`} aria-hidden="true"></i></button>;
+      }
+
+      function clone(value) { return JSON.parse(JSON.stringify(value ?? {})); }
+      function mergeDeep(base, overrides) { for (const [key, value] of Object.entries(overrides || {})) { if (value && typeof value === "object" && !Array.isArray(value) && base[key] && typeof base[key] === "object" && !Array.isArray(base[key])) mergeDeep(base[key], value); else base[key] = value; } return base; }
+      function flattenStepTree(steps, depth = 0, parentId = "") { return (steps || []).flatMap(step => [{ step, id: step.id, depth, parentId }, ...flattenStepTree(step.steps || [], depth + 1, step.id)]); }
+      function findStepById(steps, stepId) { if (!stepId) return null; for (const step of steps || []) { if (step.id === stepId) return step; const child = findStepById(step.steps || [], stepId); if (child) return child; } return null; }
+      function findStepPath(steps, stepId, trail = []) { for (const step of steps || []) { const nextTrail = [...trail, step]; if (step.id === stepId) return nextTrail; const childTrail = findStepPath(step.steps || [], stepId, nextTrail); if (childTrail.length) return childTrail; } return []; }
+      function mutateStepById(steps, stepId, mutator) { for (const step of steps || []) { if (step.id === stepId) { mutator(step); return true; } if (mutateStepById(step.steps || [], stepId, mutator)) return true; } return false; }
+      function containsStepId(steps, stepId) { return Boolean(findStepById(steps, stepId)); }
+      function insertStepIntoTree(steps, targetId, newStep) {
+        if (!targetId) return [...steps, newStep];
+        const inserted = insertStepIntoTreeInner(steps || [], targetId, newStep);
+        return inserted.matched ? inserted.steps : [...steps, newStep];
+      }
+      function insertStepIntoTreeInner(steps, targetId, newStep) {
+        let matched = false;
+        const next = (steps || []).map(step => {
+          const cloned = clone(step);
+          if (cloned.id === targetId && cloned.type === "foreach") {
+            matched = true;
+            cloned.steps = [...(cloned.steps || []), newStep];
+            return cloned;
+          }
+          if (cloned.steps?.length) {
+            const childResult = insertStepIntoTreeInner(cloned.steps, targetId, newStep);
+            if (childResult.matched) matched = true;
+            cloned.steps = childResult.steps;
+          }
+          return cloned;
+        });
+        return { steps: next, matched };
+      }
+      function removeStepFromTree(steps, stepId) { return (steps || []).reduce((items, step) => { if (step.id === stepId) return items; const cloned = clone(step); if (cloned.steps?.length) cloned.steps = removeStepFromTree(cloned.steps, stepId); items.push(cloned); return items; }, []); }
+      function duplicateStepInTree(steps, stepId, newId) { return (steps || []).reduce((items, step) => { const cloned = clone(step); if (cloned.steps?.length) cloned.steps = duplicateStepInTree(cloned.steps, stepId, newId); items.push(cloned); if (step.id === stepId) items.push({ ...clone(step), id: newId }); return items; }, []); }
+      function insertAfterStepInTree(steps, targetId, newStep) {
+        let matched = false;
+        const next = [];
+        for (const step of steps || []) {
+          const cloned = clone(step);
+          if (!matched && cloned.steps?.length) {
+            const childResult = insertAfterStepInTree(cloned.steps, targetId, newStep);
+            if (childResult.matched) {
+              cloned.steps = childResult.steps;
+              matched = true;
+            }
+          }
+          next.push(cloned);
+          if (!matched && step.id === targetId) {
+            next.push(newStep);
+            matched = true;
+          }
+        }
+        return { steps: next, matched };
+      }
+      function insertNewStep(steps, instruction) {
+        const { targetId, mode, step } = instruction || {};
+        if (!targetId || mode === "root") return [...(steps || []), step];
+        if (mode === "child") return insertStepIntoTree(steps || [], targetId, step);
+        if (mode === "after") {
+          const inserted = insertAfterStepInTree(steps || [], targetId, step);
+          return inserted.matched ? inserted.steps : [...(steps || []), step];
+        }
+        return [...(steps || []), step];
+      }
+      function extractStepFromTree(steps, stepId) {
+        let extracted = null;
+        const next = [];
+        for (const step of steps || []) {
+          if (!extracted && step.id === stepId) {
+            extracted = clone(step);
+            continue;
+          }
+          const cloned = clone(step);
+          if (!extracted && cloned.steps?.length) {
+            const childResult = extractStepFromTree(cloned.steps, stepId);
+            if (childResult.extracted) {
+              cloned.steps = childResult.steps;
+              extracted = childResult.extracted;
+            }
+          }
+          next.push(cloned);
+        }
+        return { steps: next, extracted };
+      }
+      function reorderWithinSiblingList(steps, stepId, direction) {
+        const list = [...(steps || [])];
+        const index = list.findIndex(step => step.id === stepId);
+        if (index >= 0) {
+          const targetIndex = index + direction;
+          if (targetIndex < 0 || targetIndex >= list.length) return list;
+          const [item] = list.splice(index, 1);
+          list.splice(targetIndex, 0, item);
+          return list;
+        }
+        return list.map(step => {
+          const cloned = clone(step);
+          if (cloned.steps?.length) cloned.steps = reorderWithinSiblingList(cloned.steps, stepId, direction);
+          return cloned;
+        });
+      }
+      function moveStepUpInTree(steps, stepId) { return reorderWithinSiblingList(steps, stepId, -1); }
+      function moveStepDownInTree(steps, stepId) { return reorderWithinSiblingList(steps, stepId, 1); }
+      function promoteStepToRoot(steps, stepId) {
+        const extracted = extractStepFromTree(steps || [], stepId);
+        if (!extracted.extracted) return steps;
+        return [...extracted.steps, extracted.extracted];
+      }
+      function moveStepInTree(steps, stepId, targetId, mode) {
+        const extracted = extractStepFromTree(steps || [], stepId);
+        if (!extracted.extracted) return steps;
+        if (targetId && containsStepId([extracted.extracted], targetId)) return steps;
+        return insertNewStep(extracted.steps, { targetId, mode, step: extracted.extracted });
+      }
+      function renameStepIdInTree(steps, stepId, nextId) {
+        return (steps || []).map(step => {
+          const cloned = clone(step);
+          if (cloned.id === stepId) cloned.id = nextId;
+          if (cloned.steps?.length) cloned.steps = renameStepIdInTree(cloned.steps, stepId, nextId);
+          return cloned;
+        });
+      }
+      function rewriteStepReferenceStrings(value, previousId, nextId) {
+        if (typeof value === "string") {
+          const escaped = escapeRegExp(previousId);
+          return value.replace(new RegExp(`steps\\.${escaped}(?=\\.|\\s*\\}\\})`, "g"), `steps.${nextId}`);
+        }
+        if (Array.isArray(value)) return value.map(item => rewriteStepReferenceStrings(item, previousId, nextId));
+        if (value && typeof value === "object") {
+          return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, rewriteStepReferenceStrings(item, previousId, nextId)]));
+        }
+        return value;
+      }
+      function rewriteStepReferencesInTree(steps, previousId, nextId) {
+        return (steps || []).map(step => {
+          const cloned = clone(step);
+          cloned.config = rewriteStepReferenceStrings(cloned.config || {}, previousId, nextId);
+          if (cloned.steps?.length) cloned.steps = rewriteStepReferencesInTree(cloned.steps, previousId, nextId);
+          return cloned;
+        });
+      }
+      function nestStepUnderPreviousForeach(steps, stepId) {
+        const list = [...(steps || [])];
+        const index = list.findIndex(step => step.id === stepId);
+        if (index > 0 && list[index - 1]?.type === "foreach") {
+          const previous = clone(list[index - 1]);
+          const current = clone(list[index]);
+          previous.steps = [...(previous.steps || []), current];
+          list.splice(index - 1, 2, previous);
+          return list;
+        }
+        return list.map(step => {
+          const cloned = clone(step);
+          if (cloned.steps?.length) cloned.steps = nestStepUnderPreviousForeach(cloned.steps, stepId);
+          return cloned;
+        });
+      }
+      function uniqueStepId(steps, serviceType) { const base = serviceType.replace(/[^a-zA-Z0-9_-]/g, "_"); const used = new Set(flattenStepTree(steps).map(item => item.id)); let index = used.size + 1; let candidate = `${base}_${index}`; while (used.has(candidate)) { index += 1; candidate = `${base}_${index}`; } return candidate; }
+      function parseScalarValue(raw, type) { if (raw === "") return null; if (type === "integer") return Number.parseInt(raw, 10); if (type === "float") return Number.parseFloat(raw); return raw; }
+      function formatStructuredValue(value, type) { if (typeof value === "string") return value; if (value === undefined || value === null) return type === "array" ? "[]" : "{}"; return JSON.stringify(value, null, 2); }
+      function parseStructuredValue(raw, type) { if (!raw.trim()) return type === "array" ? [] : {}; try { return JSON.parse(raw); } catch (_) { return raw; } }
+      function workflowVariableDefaults(workflow) { const result = {}; for (const [key, definition] of Object.entries(workflow.variables || {})) result[key] = definition && typeof definition === "object" && Object.prototype.hasOwnProperty.call(definition, "default") ? definition.default : definition; return result; }
+      function formatVariableDefault(definition) { const value = definition && typeof definition === "object" && Object.prototype.hasOwnProperty.call(definition, "default") ? definition.default : definition; return typeof value === "object" ? JSON.stringify(value) : String(value ?? ""); }
+      function parseLooseValue(raw) { const trimmed = String(raw ?? "").trim(); if (!trimmed) return ""; if (trimmed === "true") return true; if (trimmed === "false") return false; if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed); if ((trimmed.startsWith("[") && trimmed.endsWith("]")) || (trimmed.startsWith("{") && trimmed.endsWith("}"))) { try { return JSON.parse(trimmed); } catch (_) {} } return raw; }
+      function safeVariableName(raw) { return String(raw || "").trim().replace(/[^a-zA-Z0-9_]/g, "_").replace(/^([^a-zA-Z_])/, "_$1"); }
+      function parseBatchScenes(raw) { return [...new Set(String(raw || "").split(/[\n,;]+/).map(item => item.trim()).filter(Boolean))]; }
+      function safeName(raw) { return String(raw || "scene").replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^_+|_+$/g, "") || "scene"; }
+      function escapeRegExp(value) { return String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+      function replaceScene(path, currentScene, nextScene, fallback) { const raw = String(path || ""); return currentScene && raw.includes(currentScene) ? raw.split(currentScene).join(nextScene) : fallback; }
+      function profileForScene(profile, scene) { return { ...profile, scene, input_root: replaceScene(profile.input_root, profile.scene, scene, `./input/${scene}_${profile.variant}`), output_root: replaceScene(profile.output_root, profile.scene, scene, `./output/${scene}`), report_root: replaceScene(profile.report_root, profile.scene, scene, `./output/${scene}/reports`) }; }
+      function clamp(value, min, max) { return Math.min(Math.max(value, min), max); }
+      function variableDefaultValue(definition) { return definition && typeof definition === "object" && Object.prototype.hasOwnProperty.call(definition, "default") ? definition.default : definition; }
+      function getValueKind(value) { if (Array.isArray(value)) return "array"; if (value && typeof value === "object") return "object"; if (typeof value === "boolean") return "boolean"; if (typeof value === "number") return "number"; return "string"; }
+      function coerceValueKind(value, nextKind) {
+        if (nextKind === "array") return Array.isArray(value) ? value : (value == null || value === "" ? [] : [String(value)]);
+        if (nextKind === "object") return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+        if (nextKind === "boolean") return Boolean(value);
+        if (nextKind === "number") return typeof value === "number" ? value : 0;
+        return value == null ? "" : String(value);
+      }
+      function looksLikeTemplateString(value) { return typeof value === "string" && /\{\{.+\}\}/.test(value); }
+      function isScalarValue(value) { return value == null || ["string", "number", "boolean"].includes(typeof value); }
+      function canUseSimpleListEditor(value) { return Array.isArray(value) && value.every(isScalarValue); }
+      function getStructuredEditorMode(kind, value, allowReference) {
+        if (allowReference && looksLikeTemplateString(value)) return "reference";
+        if (kind === "array") return canUseSimpleListEditor(value) || !Array.isArray(value) ? "list" : "json";
+        return "json";
+      }
+      function describeInputSpec(input) { return `需要提供 ${resourceKindLabel(input.kind)} 类型输入，用于参数 ${input.id}。`; }
+      function hasDirectOutputReference(output) { return !["directory_list", "sequence_list", "sequence_pair_list", "buffer_set"].includes(output.kind); }
+      function describeOutputSpec(output) { return hasDirectOutputReference(output) ? `输出 ${resourceKindLabel(output.kind)} 资源，可供后续节点继续引用。` : `输出 ${resourceKindLabel(output.kind)} 结果集合；后续节点应优先引用对应的 summary 字段。`; }
+      function resourceKindLabel(kind) { return { file: "文件", directory: "目录", directory_list: "目录数组", sequence_root: "序列根目录", sequence_list: "序列列表", sequence_pair_list: "序列配对列表", buffer_set: "buffer 集合", scene_list: "场景列表", exr_sequence: "EXR 序列", report: "报告目录", video: "视频", json: "JSON", log: "日志" }[kind] || kind; }
+      function getSummaryHints(serviceType) { return {
+        folder_discovery: [{ path: "items", label: "目录对象数组，每项包含 name/path/file_count/frame_count；可用于 scene 或 sequence 层 foreach", valueKind: "array", paramTypes: ["array"] }],
+        sequence_pair_mapper: [{ path: "merge_sequences", label: "process_merge_sequences 可消费的合并规则数组", valueKind: "array", paramTypes: ["array"] }],
+        buffer_selection: [{ path: "matched_frames", label: "各 buffer 关键词匹配到的帧数对象", valueKind: "object", paramTypes: ["object"] }]
+      }[serviceType] || []; }
+      function getRunProgress(runJob) {
+        if (!runJob) return { percent: 0, percentText: "", label: "等待运行", detail: "", caption: "" };
+        const status = runJob.status || "pending";
+        if (status === "success" || status === "dry_run") return { percent: 100, percentText: "100%", label: "已完成", detail: "workflow 已完成", caption: "已完成" };
+        if (status === "failed") return { percent: 100, percentText: "失败", label: "运行失败", detail: runJob.error || "workflow 执行失败", caption: "运行失败" };
+        if (status === "cancelled") return { percent: 100, percentText: "已中止", label: "运行已中止", detail: runJob.error || "workflow 已停止", caption: "运行已中止" };
+        const events = runJob.events || [];
+        const latestStep = [...events].reverse().find(event => (event.type === "step_started" || event.type === "step_completed") && event.depth === 0);
+        const latestIteration = [...events].reverse().find(event => event.type === "foreach_iteration_started" || event.type === "foreach_iteration_completed");
+        const totalSteps = Number(latestStep?.total || 0);
+        const currentIndex = Number(latestStep?.index || 0);
+        let percent = status === "pending" ? 2 : 8;
+        let detail = latestStep?.message || "正在准备运行...";
+        let completedSteps = 0;
+        if (totalSteps > 0 && currentIndex > 0) {
+          completedSteps = latestStep.type === "step_completed" ? currentIndex : (currentIndex - 1);
+          percent = (completedSteps / totalSteps) * 100;
+          if (latestIteration && latestStep?.step_id === latestIteration.step_id && Number(latestIteration.iteration_total || 0) > 0) {
+            const iterationTotal = Number(latestIteration.iteration_total || 0);
+            const iterationIndex = Number(latestIteration.iteration_index || 0);
+            const iterationProgress = latestIteration.type === "foreach_iteration_completed" ? ((iterationIndex + 1) / iterationTotal) : (iterationIndex / iterationTotal);
+            percent = ((currentIndex - 1) + iterationProgress) / totalSteps * 100;
+            detail = `当前第 ${currentIndex}/${totalSteps} 步，迭代 ${(iterationIndex || 0) + 1}/${iterationTotal}`;
+          } else {
+            detail = `当前第 ${currentIndex}/${totalSteps} 步`;
+          }
+        }
+        percent = Math.max(2, Math.min(status === "cancelling" ? 99 : 98, percent));
+        const percentText = `${Math.round(percent)}%`;
+        const label = status === "cancelling" ? "正在中止..." : "正在运行";
+        const caption = latestStep && totalSteps > 0
+          ? `已完成 ${Math.max(0, completedSteps)}/${totalSteps} 步${currentIndex > 0 ? ` · 当前第 ${currentIndex}/${totalSteps} 步` : ""}`
+          : "运行中";
+        return { percent, percentText, label, detail, caption };
+      }
+      function getGenericStepReferences(service, stepRef) {
+        const refs = [
+          { title: "summary", subtitle: "object", description: "节点运行摘要对象；不同节点包含不同字段。", reference: `{{steps.${stepRef}.summary}}` },
+          { title: "status", subtitle: "string", description: "节点状态，例如 success、dry_run、failed。", reference: `{{steps.${stepRef}.status}}` }
+        ];
+        if (service.config_style === "json_config") {
+          refs.push({ title: "summary.config_path", subtitle: "path", description: "本次物化后的 JSON 配置文件路径。", reference: `{{steps.${stepRef}.summary.config_path}}` });
+          refs.push({ title: "summary.config", subtitle: "object", description: "本次运行实际使用的完整配置对象。", reference: `{{steps.${stepRef}.summary.config}}` });
+        }
+        if (service.mutation_mode !== "read_only") {
+          refs.push({ title: "artifacts.command.path", subtitle: "path", description: "命令记录文件路径。", reference: `{{steps.${stepRef}.artifacts.command.path}}` });
+          refs.push({ title: "artifacts.stdout.path", subtitle: "path", description: "标准输出日志路径。", reference: `{{steps.${stepRef}.artifacts.stdout.path}}` });
+          refs.push({ title: "artifacts.stderr.path", subtitle: "path", description: "错误输出日志路径。", reference: `{{steps.${stepRef}.artifacts.stderr.path}}` });
+        }
+        return refs;
+      }
+      function getExpectedInputKind(service, param) {
+        const input = (service.inputs || []).find(item => item.id === param.id);
+        return input ? input.kind : "";
+      }
+      function looksLikePathIdentifier(name) { return /(path|root|dir|folder|file|input|output|report|log|config)/i.test(String(name || "")); }
+      function looksLikePathValue(value) { return typeof value === "string" && /[\\/]|^\.|\{\{.+\}\}/.test(value); }
+      function isVariableCompatibleWithParam(value, param, key = "") {
+        if (param.param_type === "array") {
+          if (Array.isArray(value)) return true;
+          if (["directory", "path", "file"].includes(param.control || "") || looksLikePathIdentifier(key) || looksLikePathIdentifier(param.id)) return typeof value === "string";
+          return false;
+        }
+        if (param.param_type === "object") return value && typeof value === "object" && !Array.isArray(value);
+        if (param.param_type === "boolean") return typeof value === "boolean";
+        if (param.param_type === "integer" || param.param_type === "float") return typeof value === "number";
+        if (["directory", "path", "file"].includes(param.param_type)) return typeof value === "string" && (looksLikePathIdentifier(key) || looksLikePathIdentifier(param.id) || looksLikePathValue(value));
+        return ["string", "number", "boolean"].includes(typeof value);
+      }
+      function isOutputCompatibleWithParam(param, output, service) {
+        const expectedKind = getExpectedInputKind(service, param);
+        if (expectedKind) return output.kind === expectedKind;
+        if (["directory", "path"].includes(param.param_type)) return ["directory", "sequence_root", "exr_sequence", "report"].includes(output.kind);
+        if (param.param_type === "file") return ["file", "json", "log", "video"].includes(output.kind);
+        return false;
+      }
+      function isSummaryHintCompatible(param, hint, service) {
+        const expectedKind = getExpectedInputKind(service, param);
+        if (expectedKind && hint.resourceKind) return expectedKind === hint.resourceKind;
+        return (hint.paramTypes || []).includes(param.param_type);
+      }
+      function dedupeSuggestions(items) {
+        const seen = new Set();
+        return items.filter(item => {
+          const key = `${item.label}|${item.value}`;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+      }
+      function getParamSuggestions({ workflow, currentStepId, service, services, param }) {
+        const suggestions = [];
+        for (const [key, definition] of Object.entries((workflow && workflow.variables) || {})) {
+          const value = variableDefaultValue(definition);
+          if (isVariableCompatibleWithParam(value, param, key)) suggestions.push({ label: key, value: `{{${key}}}` });
+        }
+        for (const step of findStepPath((workflow && workflow.steps) || [], currentStepId).filter(item => item.type === "foreach")) {
+          const itemName = step.config?.item_name || "item";
+          const indexName = step.config?.index_name || "index";
+          suggestions.push({ label: itemName, value: `{{${itemName}}}` });
+          if (["integer", "float", "string"].includes(param.param_type)) suggestions.push({ label: indexName, value: `{{${indexName}}}` });
+        }
+        const steps = flattenStepTree((workflow && workflow.steps) || []);
+        const currentIndex = currentStepId ? steps.findIndex(item => item.id === currentStepId) : steps.length;
+        const usableSteps = steps.slice(0, currentIndex >= 0 ? currentIndex : steps.length).map(item => item.step);
+        for (const step of usableSteps) {
+          const upstreamService = services[step.type];
+          if (!upstreamService) continue;
+          for (const output of upstreamService.outputs || []) {
+            if (isOutputCompatibleWithParam(param, output, service) && hasDirectOutputReference(output)) suggestions.push({ label: `${step.id}.${output.id}`, value: `{{steps.${step.id}.outputs.${output.id}.path}}` });
+          }
+          for (const hint of getSummaryHints(upstreamService.service_type)) {
+            if (isSummaryHintCompatible(param, hint, service)) suggestions.push({ label: `${step.id}.summary.${hint.path}`, value: `{{steps.${step.id}.summary.${hint.path}}}` });
+          }
+        }
+        return dedupeSuggestions(suggestions);
+      }
+      ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+    </script>
+  </body>
+</html>

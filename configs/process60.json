@@ -1,0 +1,36 @@
+{
+  "input_root": "./input",
+  "output_root": "./output",
+  "relocate_input_before_run": false,
+  "input_staging_dir": "input",
+  "subfolder_suffixes": ["_60"],
+  "workers": 0,
+  "copy_buffers": [
+    "PreTonemapHDRColor",
+    "BaseColor",
+    "MyStencil",
+    "MotionVector",
+    "WorldPosition",
+    "MyShadowMap"
+  ],
+  "combinations": [
+    {
+      "mode": "combineD",
+      "inputs": [
+        "Metallic",
+        "Specular",
+        "Roughness",
+        "NoV"
+      ],
+      "output_suffix": "MetallicAndSpecularAndRoughnessAndNoV"
+    },
+    {
+      "mode": "combineE",
+      "inputs": [
+        "MyWorldNormal",
+        "SceneDepth"
+      ],
+      "output_suffix": "WorldNormalAndSceneDepth"
+    }
+  ]
+}

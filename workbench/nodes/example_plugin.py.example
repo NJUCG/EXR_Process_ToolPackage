@@ -1,0 +1,20 @@
+"""Example plugin: 演示如何在不修改 ``services.py`` 的情况下扩展节点。
+
+把本文件复制成 ``my_plugin.py`` 并修改 ``register`` 函数即可注册新节点。
+本示例没有真实业务逻辑，仅展示注册流程，所以默认不暴露任何节点。
+"""
+
+from __future__ import annotations
+
+from process_exr.workbench.services import ServiceRegistry
+
+
+def register(registry: ServiceRegistry) -> None:  # noqa: ARG001 - 仅作为模板
+    """示例 register 函数，默认不做任何事。
+
+    如果需要真正注册节点，可参考 ``services.py`` 中
+    ``_register_cli_tool_services`` 等函数的写法：
+    构造 ``ServiceDefinition`` 并配套提供 handler，然后调用
+    ``registry.register(definition, handler)``。
+    """
+    return None

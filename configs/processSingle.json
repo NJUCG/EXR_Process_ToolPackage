@@ -1,0 +1,9 @@
+{
+  "input_root": "./input",
+  "output_root": "./output",
+  "subfolder_suffixes": ["_60"],
+  "workers": 0,
+  "copy_buffers": [
+    "MyShadowMap"
+  ]
+}

@@ -1,0 +1,59 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Caches / linters
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyright/
+.tox/
+
+# Editors / IDE
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Env files
+.env
+.env.*
+!.env.example
+
+# Workbench runtime artifacts
+output/
+input/Town_30/
+input/Town_60/
+input/merge60with30/
+quick/
+
+# Workflow user drafts (保留 examples/ 作为模板，user/ 视为本地草稿)
+workflows/user/
+
+# Logs
+*.log
+
+# OS-level scratch
+*.tmp
+*.bak
+
+# Big data assets accidentally dropped in
+*.exr
+*.npy
+*.mp4
+*.mov
+*.mkv
+# 但保留 example shadowmap 和测试 fixture 时可在此 unignore：
+# !input/shadowmap/example_*.exr
